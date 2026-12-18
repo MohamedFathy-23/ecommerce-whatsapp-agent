@@ -1,0 +1,26 @@
+# secrets
+.env
+*.env
+!.env.example
+
+# databases & WhatsApp login
+*.db
+*.sqlite
+*.sqlite3
+whatsapp_session*
+*.session
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+*.egg-info/
+
+# os / ide
+.DS_Store
+__MACOSX/
+.idea/
+.vscode/

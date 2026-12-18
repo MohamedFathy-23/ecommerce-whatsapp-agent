@@ -1,0 +1,110 @@
+# E-Commerce WhatsApp AI Agent (CodeMZ Graduation Project)
+
+An autonomous WhatsApp agent for an online store. Customers write in Arabic or English; the agent (Gemini 2.5 + function calling) searches products, manages the cart, checks out, tracks and cancels orders by calling a real FastAPI backend. It can run **several tools in one turn** and never invents prices, stock, order IDs or statuses.
+
+## 1. Architecture
+
+```
+WhatsApp (Neonize)  ->  bot.py ─┐
+Terminal            ->  simulate_chat.py ─┴->  agent.py (Gemini loop, sessions, safety guards)
+                                                   └-> tools.py (10 functions, HTTP) -> backend/ (FastAPI + SQLite)
+```
+
+| Layer | File | Responsibility |
+|---|---|---|
+| Ingress | `bot.py` | Neonize client, QR login, per-sender routing, ignores own/group messages, reconnect loop |
+| Reasoner | `agent.py` | Gemini chat per customer (`customer_sessions[id]`), manual multi-tool loop, limits, guards |
+| Tools | `tools.py` | 10 typed + documented functions; validate input, call backend, return `{"success": ...}` dicts |
+| Backend | `backend/` | Categories, products, carts, checkout, orders, inventory |
+
+## 2. Technologies
+Python 3.11+, FastAPI, SQLAlchemy + SQLite, Pydantic, `google-genai` (Gemini 2.5, `http_options={"api_version": "v1beta"}`), Neonize, requests, python-dotenv, pytest.
+
+## 3. Folder structure
+```
+ecommerce-whatsapp-agent/
+├── backend/ (main.py models.py database.py schemas.py seed_data.py; ecommerce.db is generated)
+├── tools.py  agent.py  bot.py  simulate_chat.py  config.py
+├── tests/    (test_tools.py, test_agent.py, test_backend_integration.py)
+├── requirements.txt  .env.example  .gitignore  pytest.ini  README.md
+```
+
+## 4. Changes made to the provided starter backend
+The starter did not match the spec in a few places, so these **minimal changes** were made (all marked `ADDED`/`CHANGED` in the code):
+
+1. **Shipping address**: the starter's checkout only accepted `customer_phone`. Added `Order.shipping_address`, accepted in `POST /orders/checkout` and returned in order responses.
+2. **Cancellation rules**: the starter let you cancel any order, even shipped ones, and returned 200 for repeat cancels. Now: already-cancelled -> 400, shipped/delivered -> 400, only `pending/confirmed/processing` can be cancelled. Stock is restored in the same transaction.
+3. **Checkout transaction**: stock is deducted with an atomic conditional `UPDATE ... WHERE stock >= qty`; any failure rolls back the whole order (no partial deduction, cart kept).
+4. **Status validation**: `PATCH /orders/{id}/status` only accepts known statuses; cancelled orders can't be re-opened.
+5. **`DATABASE_URL`** env var is honoured (default stays `backend/ecommerce.db`).
+
+Endpoints are used **without trailing slashes** (`/categories`, `/products`, ...) because that is how the starter defines them; the spec table's trailing slashes would cause redirects. `search_products(keyword)` maps to the backend's `search` query parameter. If you already have an `ecommerce.db` from the old schema, delete it and re-seed (new column).
+
+## 5. Installation
+```bash
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env               # Windows: copy .env.example .env
+```
+Edit `.env`: put your key from https://aistudio.google.com/apikey in `GEMINI_API_KEY`. Optionally set `GEMINI_MODEL` (default `gemini-2.5-flash`), `BACKEND_BASE_URL` (default `http://127.0.0.1:8000`), `STORE_CURRENCY` (default `EGP`, the backend stores bare numbers).
+
+## 6. Running (3 terminals)
+```bash
+# 1) backend (imports are flat, so run from inside backend/)
+cd backend
+python seed_data.py                # creates ecommerce.db with 3 categories / 7 products
+uvicorn main:app --reload --port 8000     # docs: http://127.0.0.1:8000/docs
+
+# 2) terminal simulator (same agent and tools as WhatsApp)
+python simulate_chat.py --trace
+#   /switch <id>  change simulated customer   /reset  /trace  /exit
+
+# 3) WhatsApp bot
+python bot.py
+```
+
+### QR authentication
+On first run `bot.py` prints a QR code in the terminal. On your phone: WhatsApp -> Settings -> **Linked devices** -> **Link a device** -> scan. The session is saved in `whatsapp_session.db` (git-ignored), so later runs connect without a QR. Message the linked number **from another phone/number** (a message you send to yourself is ignored as "from me").
+
+## 7. Example conversations
+```
+You: Show me all available gaming mice.
+Agent: We have *Wireless Gaming Mouse* for *49.99 EGP* (25 in stock).
+
+You: Check the keyboard and gaming mouse, add one of each, then checkout to Cairo - Maadi.
+Agent: Both are available. Added to your cart. Order *#1* confirmed, total *139.98 EGP*, shipping to *Cairo - Maadi*.
+
+You: Track order 1 / Cancel order 1
+```
+```
+You: عايز أعرف المنتجات المتاحة عندكم وأضيف ماوس للسلة.
+Agent: المتاح عندنا: ... وتمت إضافة *Wireless Gaming Mouse* (*49.99 ج.م*) لسلتك.
+```
+(Replies are generated by Gemini, so wording varies; the data comes from the backend.) Order IDs start at 1 on a fresh database; the spec's "#104" is just an example.
+
+## 8. How multi-tool calling works
+1. The user message goes to the customer's Gemini chat with all 10 functions registered (`automatic_function_calling` disabled).
+2. If the response contains `function_calls`, `ToolExecutor` runs them **in the order given** and sends all results back in one message.
+3. Repeat until Gemini answers in plain text (max 8 rounds / 15 tool calls per message, then a safe fallback message).
+4. Guards: `customer_name` is always overwritten with the session's WhatsApp ID; `track_order`/`cancel_order`/`remove_cart_item` verify the order/line belongs to that customer; **checkout is refused if an earlier `add_item_to_cart` in the same turn failed**; unknown tools and bad arguments return an error to the model instead of crashing.
+5. Zero hallucination: the system prompt forces data to come from tool results, and success claims only after `success=true`.
+
+## 9. Testing
+```bash
+pytest                                   # or: python -m unittest tests.test_tools tests.test_agent tests.test_backend_integration
+```
+- `test_tools.py`: all 10 tools, validation, backend errors, backend down/timeout (HTTP mocked).
+- `test_agent.py`: multi-tool order, checkout blocking, loop limits, Gemini failure, session isolation, cross-customer access, Arabic/English (fake Gemini).
+- `test_backend_integration.py`: real temp SQLite via FastAPI TestClient: endpoints, stock deduction, rollback, cancellation + stock restoration, double cancel, an end-to-end multi-tool turn.
+No test calls Gemini or WhatsApp. Acceptance tests 1-8 with real Gemini must be run manually with your API key (use the simulator).
+
+## 10. Troubleshooting
+| Problem | Fix |
+|---|---|
+| "store backend is not reachable" | start `uvicorn` (step 1); check `BACKEND_BASE_URL` |
+| Generic apology message | `GEMINI_API_KEY` missing/invalid or quota hit; check the terminal log |
+| `404 models/...` from Gemini | set `GEMINI_MODEL` to a model available to your key |
+| `no such column: orders.shipping_address` | delete old `backend/ecommerce.db`, run `python seed_data.py` |
+| `ModuleNotFoundError: models` | run the backend from inside `backend/` |
+| QR not shown / bot silent | re-run in a real terminal; delete `whatsapp_session.db` to re-link; message from a different number |
